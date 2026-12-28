@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>سجّل</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="سجّل">
+<meta name="theme-color" content="#111113">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<style>
+body{margin:0;font-family:-apple-system,sans-serif;background:#111113;color:#f2f2f2;padding:calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 16px);text-align:center}
+h1{margin:0 0 4px}
+#state{color:#aaa;font-size:14px;min-height:20px}
+#time{font-size:56px;font-variant-numeric:tabular-nums;margin:24px 0;direction:ltr}
+#rec{width:96px;height:96px;border-radius:50%;border:6px solid #fff;background:#e5383b;cursor:pointer}
+#rec.on{border-radius:24px}
+ul{list-style:none;padding:0;margin:32px 0 0;text-align:right}
+li{background:#1d1d21;border-radius:14px;padding:12px;margin-bottom:10px}
+audio{width:100%;margin:8px 0}
+li button{background:#2c2c32;color:#fff;border:0;border-radius:9px;padding:9px 14px;margin-left:6px;font-size:14px}
+</style>
+</head>
+<body>
+<h1>سجّل</h1>
+<div id="state"></div>
+<div id="time">00:00</div>
+<button id="rec" aria-label="بدء التسجيل"></button>
+<ul id="list"></ul>
+<script>
+const $=id=>document.getElementById(id);
+const say=t=>$('state').textContent=t;
+let db,mr,stream,timer,lock,busy=false;
+
+const open=new Promise((ok,no)=>{const r=indexedDB.open('sajjil',1);
+  r.onupgradeneeded=()=>r.result.createObjectStore('recs',{keyPath:'id'});
+  r.onsuccess=()=>ok(db=r.result);r.onerror=()=>no(r.error)});
+const tx=(mode,fn)=>new Promise((ok,no)=>{const t=db.transaction('recs',mode),r=fn(t.objectStore('recs'));
+  t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>no(t.error)});
+
+const ext=type=>type.includes('mp4')?'m4a':type.includes('ogg')?'ogg':'webm';
+async function render(){
+  const items=(await tx('readonly',s=>s.getAll())).reverse();
+  $('list').querySelectorAll('audio').forEach(a=>URL.revokeObjectURL(a.src));
+  $('list').replaceChildren(...items.map(it=>{
+    const li=document.createElement('li'),name=document.createElement('div'),a=document.createElement('audio');
+    name.textContent=it.name;a.controls=true;a.src=URL.createObjectURL(it.blob);
+    li.append(name,a);
+    const btn=(label,fn)=>{const b=document.createElement('button');b.textContent=label;b.onclick=fn;li.append(b)};
+    btn('حفظ / مشاركة',()=>{
+      const f=new File([it.blob],it.name.replace(/[\/:]/g,'-')+'.'+ext(it.blob.type),{type:it.blob.type});
+      if(navigator.canShare&&navigator.canShare({files:[f]}))navigator.share({files:[f]}).catch(()=>{});
+      else{const l=document.createElement('a');l.href=a.src;l.download=f.name;l.click()}
+    });
+    btn('تغيير الاسم',async()=>{const n=prompt('الاسم الجديد',it.name);
+      if(n&&n.trim()){it.name=n.trim();await tx('readwrite',s=>s.put(it));render()}});
+    btn('حذف',async()=>{if(confirm('حذف «'+it.name+'»؟')){await tx('readwrite',s=>s.delete(it.id));render()}});
+    return li;
+  }));
+}
+
+async function start(){
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}
+  catch(e){say('لم أستطع فتح المايكروفون. اسمح به من الإعدادات.');return}
+  const chunks=[],began=Date.now();
+  mr=new MediaRecorder(stream);
+  mr.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+  mr.onstop=async()=>{
+    clearInterval(timer);stream.getTracks().forEach(t=>t.stop());lock?.release().catch(()=>{});
+    $('rec').classList.remove('on');$('rec').setAttribute('aria-label','بدء التسجيل');$('time').textContent='00:00';
+    const blob=new Blob(chunks,{type:mr.mimeType||chunks[0]?.type||'audio/mp4'});
+    if(!blob.size){say('لم يُسجَّل شيء.');return}
+    try{await tx('readwrite',s=>s.put({id:began,name:'تسجيل '+new Date(began).toLocaleString('ar-IQ'),blob}));say('تم الحفظ');render()}
+    catch(e){say('فشل الحفظ، ربما امتلأت المساحة.')}
+  };
+  mr.start(1000);
+  $('rec').classList.add('on');$('rec').setAttribute('aria-label','إيقاف التسجيل');say('جارٍ التسجيل… أبقِ التطبيق مفتوحًا');
+  timer=setInterval(()=>{const s=Math.floor((Date.now()-began)/1000);
+    $('time').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')},250);
+  try{lock=await navigator.wakeLock?.request('screen')}catch(e){}
+}
+const stop=()=>{if(mr&&mr.state!=='inactive')mr.stop()};
+
+$('rec').onclick=async()=>{
+  if(busy)return;busy=true;
+  if(mr&&mr.state!=='inactive')stop();else await start();
+  busy=false;
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
+
+open.then(render).catch(()=>say('التخزين غير متاح. لا تستخدم التصفح الخاص.'));
+navigator.storage?.persist?.();
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('sw.js').catch(()=>say('تعذّر تجهيز العمل دون إنترنت.'));
+  navigator.serviceWorker.ready.then(()=>{if(!mr)say('جاهز للعمل دون إنترنت ✓')});
+}
+</script>
+</body>
+</html>
