@@ -39,7 +39,72 @@ const open=new Promise((ok,no)=>{const r=indexedDB.open('sajjil',1);
 const tx=(mode,fn)=>new Promise((ok,no)=>{const t=db.transaction('recs',mode),r=fn(t.objectStore('recs'));
   t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>no(t.error)});
 
-const ext=type=>type.includes('mp4')?'m4a':type.includes('ogg')?'ogg':'webm';
+
+const FX=[['calm','✨ هادئ راقي'],['cine','🎬 راوي سينمائي'],['deep','عميق'],['giant','عملاق'],['high','رفيع'],['chip','كرتوني'],['robot','روبوت'],['echo','صدى'],['phone','تلفون']];
+const PITCH={deep:.78,giant:.62,high:1.35,chip:1.7};
+// WSOLA time-stretch by r, then resample by r: pitch changes, length stays
+function shift(x,sr,r){
+  const N=Math.round(sr*.04)&~1,H=N/2,S=Math.round(sr*.01),len=Math.ceil(x.length*r)+N,y=new Float32Array(len);
+  let prev=0;
+  for(let o=0,k=0;o+N<len;o+=H,k++){
+    let p=Math.round(o/r);
+    if(k){const want=prev+H;let best=-Infinity,at=p;
+      for(let c=Math.max(0,p-S);c<=p+S;c+=4){let d=0,e=1e-9;
+        for(let i=0;i<H;i+=4){const v=x[c+i]||0;d+=v*(x[want+i]||0);e+=v*v}
+        const q=d/Math.sqrt(e);if(q>best){best=q;at=c}}
+      p=at}
+    for(let i=0;i<N;i++)y[o+i]+=(x[p+i]||0)*(.5-.5*Math.cos(2*Math.PI*i/N));
+    prev=p;
+  }
+  const out=new Float32Array(x.length);
+  for(let i=0;i<out.length;i++){const t=i*r,j=Math.floor(t),f=t-j;out[i]=(y[j]||0)*(1-f)+(y[j+1]||0)*f}
+  return out;
+}
+function effect(x,sr,id){
+  if(PITCH[id])return shift(x,sr,PITCH[id]);
+  if(id==='robot')return x.map((v,i)=>v*Math.sin(2*Math.PI*60*i/sr)*1.6);
+  if(id==='echo'){const d=Math.round(sr*.25),y=new Float32Array(x.length+d*4);y.set(x);
+    for(let i=d;i<y.length;i++)y[i]+=y[i-d]*.45;return y}
+  let lp=0,hp=0,last=0; const a=1-Math.exp(-2*Math.PI*3000/sr),b=Math.exp(-2*Math.PI*500/sr);
+  return x.map(v=>{lp+=a*(v-lp);hp=b*(hp+lp-last);last=lp;return hp*1.8});
+}
+// narrator chain: rumble cut, warmth, clarity, soft highs, compression, small room
+async function studio(x,sr,cine){
+  if(cine)x=shift(x,sr,.92);
+  const c=new OfflineAudioContext(1,x.length+Math.round(sr*.6),sr),src=c.createBufferSource(),b=c.createBuffer(1,x.length,sr);
+  b.copyToChannel(x,0);src.buffer=b;
+  const eq=(type,f,g,q)=>{const n=c.createBiquadFilter();n.type=type;n.frequency.value=f;n.gain.value=g||0;n.Q.value=q||.7;return n};
+  const comp=c.createDynamicsCompressor();comp.threshold.value=-24;comp.ratio.value=3;comp.attack.value=.01;comp.release.value=.25;
+  const chain=[src,eq('highpass',75),eq('lowshelf',180,cine?5:3),eq('peaking',350,-3,1),eq('peaking',3200,2,1),eq('highshelf',7500,-2),comp];
+  chain.reduce((a,n)=>(a.connect(n),n));comp.connect(c.destination);
+  const ir=c.createBuffer(1,Math.round(sr*(cine?.5:.25)),sr),d=ir.getChannelData(0);
+  for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,3);
+  const room=c.createConvolver(),wet=c.createGain();room.buffer=ir;wet.gain.value=cine?.14:.07;
+  comp.connect(room);room.connect(wet);wet.connect(c.destination);src.start();
+  const y=(await c.startRendering()).getChannelData(0);
+  let p=1e-4;for(const v of y)p=Math.max(p,Math.abs(v));
+  return y.map(v=>v*.9/p);
+}
+function wav(x,sr){
+  const v=new DataView(new ArrayBuffer(44+x.length*2)),s=(o,t)=>[...t].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  s(0,'RIFF');v.setUint32(4,36+x.length*2,true);s(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,sr,true);v.setUint32(28,sr*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);s(36,'data');v.setUint32(40,x.length*2,true);
+  let peak=1;for(const n of x)peak=Math.max(peak,Math.abs(n));
+  x.forEach((n,i)=>v.setInt16(44+i*2,n/peak*32767,true));
+  return new Blob([v],{type:'audio/wav'});
+}
+async function change(it,id,label){
+  say('جارٍ تغيير الصوت…');
+  try{
+    const ctx=new (window.AudioContext||window.webkitAudioContext)();
+    const buf=await ctx.decodeAudioData(await it.blob.arrayBuffer());ctx.close();
+    await new Promise(r=>setTimeout(r,30));
+    const blob=wav(id==='calm'||id==='cine'?await studio(buf.getChannelData(0),buf.sampleRate,id==='cine'):effect(buf.getChannelData(0),buf.sampleRate,id),buf.sampleRate);
+    await tx('readwrite',s=>s.put({id:Date.now(),name:it.name+' ('+label+')',blob}));
+    say('تم. النسخة الجديدة في أعلى القائمة');render();
+  }catch(e){say('تعذّر تغيير الصوت لهذا التسجيل.')}
+}
+const ext=type=>type.includes('wav')?'wav':type.includes('mp4')?'m4a':type.includes('ogg')?'ogg':'webm';
 async function render(){
   const items=(await tx('readonly',s=>s.getAll())).reverse();
   $('list').querySelectorAll('audio').forEach(a=>URL.revokeObjectURL(a.src));
@@ -56,12 +121,15 @@ async function render(){
     btn('تغيير الاسم',async()=>{const n=prompt('الاسم الجديد',it.name);
       if(n&&n.trim()){it.name=n.trim();await tx('readwrite',s=>s.put(it));render()}});
     btn('حذف',async()=>{if(confirm('حذف «'+it.name+'»؟')){await tx('readwrite',s=>s.delete(it.id));render()}});
+    const row=document.createElement('div');row.style.marginTop='8px';row.append('غيّر الصوت: ');
+    FX.forEach(([id,label])=>{const b=document.createElement('button');b.textContent=label;b.style.marginTop='6px';b.onclick=()=>change(it,id,label);row.append(b)});
+    li.append(row);
     return li;
   }));
 }
 
 async function start(){
-  try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:true,autoGainControl:true}})}
   catch(e){say('لم أستطع فتح المايكروفون. اسمح به من الإعدادات.');return}
   const chunks=[],began=Date.now();
   mr=new MediaRecorder(stream);
